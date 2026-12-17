@@ -471,3 +471,38 @@ fn track_decoder_options_and_draft_persist_across_reset() {
         }
     }
 }
+
+/// A frame given back with `recycle` is decoded into: the next frame is the one decoded afresh,
+/// in the recycled planes, resized when the next frame is larger; an 8-bit frame given back
+/// does no harm.
+#[cfg(feature = "prores")]
+#[test]
+fn prores_decodes_into_a_recycled_frame() {
+    use crate::frame::{ColorFamily, Plane, Samples, Subsampling};
+    use crate::prores::*;
+    let encoded = |w, h| {
+        let mut enc = Encoder::new(Profile::Proxy, w, h);
+        let packet = enc.encode(&Frame::new(w, h, ChromaFormat::Yuv422, 10, false).unwrap()).unwrap();
+        let mut expected: VideoFrame = decode_frame(&packet).unwrap().try_into().unwrap();
+        expected.pts = Some(7);
+        (enc.codec_params(), packet, expected)
+    };
+    let luma = |f: &VideoFrame| match f.planes()[0].samples() {
+        Samples::U16(v) => v.as_ptr(),
+        Samples::U8(v) => v.as_ptr().cast(),
+    };
+    let (params, small, small_frame) = encoded(32, 32);
+    let (_, large, large_frame) = encoded(64, 48);
+    let mut dec = TrackDecoder::new(&params).unwrap();
+    let first = dec.decode(&small, 7).unwrap().pop().unwrap();
+    let at = luma(&first);
+    dec.recycle(first);
+    let second = dec.decode(&small, 7).unwrap().pop().unwrap();
+    assert_eq!(second, small_frame);
+    assert_eq!(luma(&second), at, "decoded into the recycled planes");
+    dec.recycle(second);
+    assert_eq!(dec.decode(&large, 7).unwrap(), [large_frame]);
+    let gray = Plane::packed(4, 4, 8, Samples::U8(vec![0; 16])).unwrap();
+    dec.recycle(VideoFrame::new(4, 4, ColorFamily::Gray, Subsampling::S444, vec![gray], None).unwrap());
+    assert_eq!(dec.decode(&small, 7).unwrap(), [small_frame]);
+}

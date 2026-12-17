@@ -4,6 +4,14 @@ All crates share the workspace version. See [the versioning policy](docs/version
 
 ## Unreleased
 
+### craft-video: a track decoder decodes into a frame given back
+
+- New `TrackDecoder::recycle`, for a frame the caller is done with: the decoder keeps it and decodes the next frame into
+  its planes where its codec decodes into an existing frame (ProRes), resizing them to the next frame's; other codecs
+  ignore it, and a decoder given nothing decodes as before. A 4K ProRes 422 HQ track decoded about twice as fast on a
+  4-core Linux machine, since each 33 MB frame no longer goes back to the system when dropped and is faulted in again
+  for the next.
+
 ### craft-font-manager: the font list takes the room of the hidden class column
 
 - In `FontPicker`'s `Toolbar` layout, hiding the class column with its toolbar toggle widens the list's name column by

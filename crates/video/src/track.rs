@@ -115,6 +115,8 @@ pub struct TrackDecoder {
     draft: bool,
     /// Frames finished by a call that then failed, which the next call returns first.
     held: Vec<VideoFrame>,
+    /// A frame given back with [`TrackDecoder::recycle`], whose planes the next frame decodes into.
+    spare: Option<VideoFrame>,
 }
 
 impl std::fmt::Debug for TrackDecoder {
@@ -124,6 +126,7 @@ impl std::fmt::Debug for TrackDecoder {
             .field("threads", &self.threads)
             .field("draft", &self.draft)
             .field("held", &self.held.len())
+            .field("spare", &self.spare.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -150,7 +153,7 @@ impl TrackDecoder {
     pub fn with_options(params: &CodecParams, options: TrackDecoderOptions) -> Result<TrackDecoder, VideoError> {
         let threads = options.threads.map(|t| t.max(1));
         let normalized = TrackDecoderOptions { threads, draft: options.draft };
-        Ok(TrackDecoder { inner: Inner::new(params, normalized)?, codec: params.codec, threads, draft: options.draft, held: Vec::new() })
+        Ok(TrackDecoder { inner: Inner::new(params, normalized)?, codec: params.codec, threads, draft: options.draft, held: Vec::new(), spare: None })
     }
 
     /// The track's codec, as `params` gave it.
@@ -275,7 +278,14 @@ impl TrackDecoder {
                 self.output(pics, None)
             }
             #[cfg(feature = "prores")]
-            Inner::ProRes => self.single(crate::prores::decode_frame(packet)?, pts),
+            Inner::ProRes => {
+                let mut out = match self.spare.take() {
+                    Some(frame) => prores_buffers(frame),
+                    None => crate::prores::Frame::new(0, 0, crate::prores::ChromaFormat::Yuv422, 10, false)?,
+                };
+                crate::prores::decode_frame_into(packet, &crate::prores::DecodeOptions::default(), &mut out)?;
+                self.single(out, pts)
+            }
             #[cfg(feature = "dnx")]
             Inner::Dnx => self.single(crate::dnx::decode_frame(packet)?, pts),
             #[cfg(feature = "apv-decode")]
@@ -301,6 +311,16 @@ impl TrackDecoder {
                 self.single(pic, pts)
             }
         }
+    }
+
+    /// Gives back a frame the caller is done with, for the decoder to decode a later frame into its
+    /// planes rather than into new ones. A 4K frame is tens of megabytes: allocated afresh for each
+    /// frame, its memory can go back to the system when the frame is dropped and be faulted in
+    /// again, page by page, for the next. Any frame may be given back; the decoder keeps the last,
+    /// and uses it where its codec decodes into an existing frame (ProRes), resizing its planes to
+    /// the next frame's. Other codecs ignore it.
+    pub fn recycle(&mut self, frame: VideoFrame) {
+        self.spare = Some(frame);
     }
 
     /// End of stream: every frame the decoder still holds, in display order.
@@ -555,6 +575,36 @@ impl Inner {
 #[cfg(any(feature = "h264-decode", feature = "hevc-decode"))]
 fn is_annex_b(extradata: &[u8]) -> bool {
     extradata.starts_with(&[0, 0, 1]) || extradata.starts_with(&[0, 0, 0, 1])
+}
+
+/// A ProRes frame holding `frame`'s 16-bit planes, for [`crate::prores::decode_frame_into`] to
+/// decode into (an 8-bit plane cannot hold ProRes samples, and is dropped).
+#[cfg(feature = "prores")]
+fn prores_buffers(frame: VideoFrame) -> crate::prores::Frame {
+    use crate::frame::Samples;
+    let (planes, alpha) = frame.into_planes();
+    let mut planes = planes.into_iter().map(|p| match p.into_samples() {
+        Samples::U16(v) => v,
+        Samples::U8(_) => Vec::new(),
+    });
+    let mut plane = || planes.next().unwrap_or_default();
+    crate::prores::Frame {
+        width: 0,
+        height: 0,
+        chroma: crate::prores::ChromaFormat::Yuv422,
+        bit_depth: 10,
+        y: plane(),
+        cb: plane(),
+        cr: plane(),
+        alpha: alpha.and_then(|a| match a.into_samples() {
+            Samples::U16(v) => Some(v),
+            Samples::U8(_) => None,
+        }),
+        interlace: crate::prores::Interlace::Progressive,
+        color: crate::prores::ColorInfo::default(),
+        aspect_ratio: 0,
+        frame_rate_code: 0,
+    }
 }
 
 /// Annex B `extradata` holds only NAL units whose type `allowed` accepts (`codec` names it in the
